@@ -17,84 +17,78 @@
 
 #include <veekay/veekay.hpp>
 
-namespace
-{
+namespace {
 
-	constexpr uint32_t window_default_width = 1280;
-	constexpr uint32_t window_default_height = 720;
-	constexpr char window_title[] = "Veekay";
+constexpr uint32_t window_default_width = 1280;
+constexpr uint32_t window_default_height = 720;
+constexpr char window_title[] = "Veekay";
 
-	constexpr uint32_t max_frames_in_flight = 2;
+constexpr uint32_t max_frames_in_flight = 2;
 
-	GLFWwindow *window;
+GLFWwindow *window;
 
-	VkInstance vk_instance;
-	VkDebugUtilsMessengerEXT vk_debug_messenger;
-	VkPhysicalDevice vk_physical_device;
-	VkDevice vk_device;
-	VkSurfaceKHR vk_surface;
+VkInstance vk_instance;
+VkDebugUtilsMessengerEXT vk_debug_messenger;
+VkPhysicalDevice vk_physical_device;
+VkDevice vk_device;
+VkSurfaceKHR vk_surface;
 
-	VkSwapchainKHR vk_swapchain;
-	VkFormat vk_swapchain_format;
-	std::vector<VkImage> vk_swapchain_images;
-	std::vector<VkImageView> vk_swapchain_image_views;
+VkSwapchainKHR vk_swapchain;
+VkFormat vk_swapchain_format;
+std::vector<VkImage> vk_swapchain_images;
+std::vector<VkImageView> vk_swapchain_image_views;
 
-	VkQueue vk_graphics_queue;
-	uint32_t vk_graphics_queue_family;
+VkQueue vk_graphics_queue;
+uint32_t vk_graphics_queue_family;
 
-	// NOTE: ImGui rendering objects
-	VkDescriptorPool imgui_descriptor_pool;
-	VkRenderPass imgui_render_pass;
-	VkCommandPool imgui_command_pool;
-	std::vector<VkCommandBuffer> imgui_command_buffers;
-	std::vector<VkFramebuffer> imgui_framebuffers;
+// NOTE: ImGui rendering objects
+VkDescriptorPool imgui_descriptor_pool;
+VkRenderPass imgui_render_pass;
+VkCommandPool imgui_command_pool;
+std::vector<VkCommandBuffer> imgui_command_buffers;
+std::vector<VkFramebuffer> imgui_framebuffers;
 
-	VkFormat vk_image_depth_format;
-	VkImage vk_image_depth;
-	VkDeviceMemory vk_image_depth_memory;
-	VkImageView vk_image_depth_view;
+VkFormat vk_image_depth_format;
+VkImage vk_image_depth;
+VkDeviceMemory vk_image_depth_memory;
+VkImageView vk_image_depth_view;
 
-	VkRenderPass vk_render_pass;
-	std::vector<VkFramebuffer> vk_framebuffers;
+VkRenderPass vk_render_pass;
+std::vector<VkFramebuffer> vk_framebuffers;
 
-	std::vector<VkSemaphore> vk_render_semaphores;
-	std::vector<VkSemaphore> vk_present_semaphores;
-	std::vector<VkFence> vk_in_flight_fences;
-	uint32_t vk_current_frame;
+std::vector<VkSemaphore> vk_render_semaphores;
+std::vector<VkSemaphore> vk_present_semaphores;
+std::vector<VkFence> vk_in_flight_fences;
+uint32_t vk_current_frame;
 
-	VkCommandPool vk_command_pool;
-	std::vector<VkCommandBuffer> vk_command_buffers;
+VkCommandPool vk_command_pool;
+std::vector<VkCommandBuffer> vk_command_buffers;
 
 } // namespace
 
-namespace veekay
-{
+namespace veekay {
 
-	Application app;
+Application app;
 
-	namespace input
-	{
+namespace input {
 
-		void setup(void *const window_ptr);
-		void cache();
+void setup(void *const window_ptr);
+void cache();
 
-	} // namespace input
+} // namespace input
 
-	namespace graphics
-	{
+namespace graphics {
 
-		void init();
+void init();
 
-	} // namespace graphics
+} // namespace graphics
 
 } // namespace veekay
 
-int veekay::run(const veekay::ApplicationInfo &app_info)
-{
+int veekay::run(const veekay::ApplicationInfo &app_info) {
 	veekay::app.running = true;
 
-	if (!glfwInit())
-	{
+	if (!glfwInit()) {
 		std::cerr << "Failed to initialize GLFW\n";
 		return 1;
 	}
@@ -102,26 +96,29 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 	glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
 	glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
 
-#if defined(__APPLE__)
-	glfwWindowHint(GLFW_COCOA_RETINA_FRAMEBUFFER, GLFW_TRUE);
-	glfwWindowHint(GLFW_SCALE_TO_MONITOR, GLFW_TRUE);
-#endif
-
 	window = glfwCreateWindow(window_default_width, window_default_height,
 							  window_title, nullptr, nullptr);
-	if (!window)
-	{
+	if (!window) {
 		std::cerr << "Failed to create GLFW window\n";
 		return 1;
 	}
 
-	int framebuffer_width = 0, framebuffer_height = 0;
-	glfwGetFramebufferSize(window, &framebuffer_width, &framebuffer_height);
-	veekay::app.window_width = static_cast<uint32_t>(framebuffer_width);
-	veekay::app.window_height = static_cast<uint32_t>(framebuffer_height);
-
 	veekay::input::setup(window);
 
+	/* NOTE:
+		needed because otherwise on macos everything will be rendered in the top
+		corner of the application window
+	*/
+#if defined(__APPLE__) && defined(__MACH__)
+	int framebuffer_width, framebuffer_height;
+	glfwGetFramebufferSize(window, &framebuffer_width, &framebuffer_height);
+
+	app.window_width = framebuffer_width;
+	app.window_height = framebuffer_height;
+#else
+	app.window_width = window_default_width;
+	app.window_height = window_default_height;
+#endif
 
 	{ // NOTE: Initialize Vulkan: grab device and create swapchain
 		vkb::InstanceBuilder instance_builder;
@@ -130,8 +127,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 								  .request_validation_layers()
 								  .use_default_debug_messenger()
 								  .build();
-		if (!builder_result)
-		{
+		if (!builder_result) {
 			std::cerr << builder_result.error().message() << '\n';
 			return 1;
 		}
@@ -141,8 +137,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 		vk_instance = instance.instance;
 		vk_debug_messenger = instance.debug_messenger;
 
-		if (glfwCreateWindowSurface(vk_instance, window, nullptr, &vk_surface) != VK_SUCCESS)
-		{
+		if (glfwCreateWindowSurface(vk_instance, window, nullptr, &vk_surface) != VK_SUCCESS) {
 			const char *message;
 			glfwGetError(&message);
 			std::cerr << message << '\n';
@@ -155,7 +150,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.samplerAnisotropy = true,
 		};
 
-		VkPhysicalDeviceDynamicRenderingFeaturesKHR dyn_rendering{
+		VkPhysicalDeviceDynamicRenderingFeaturesKHR dyn_rendering {
 			.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR,
 			.dynamicRendering = true,
 		};
@@ -165,8 +160,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 								   .add_required_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
 								   .add_required_extension_features(dyn_rendering)
 								   .select();
-		if (!selector_result)
-		{
+		if (!selector_result) {
 			std::cerr << selector_result.error().message() << '\n';
 			return 1;
 		}
@@ -178,8 +172,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 			auto result = device_builder.build();
 
-			if (!result)
-			{
+			if (!result) {
 				std::cerr << result.error().message() << '\n';
 				return 1;
 			}
@@ -206,12 +199,11 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 		auto swapchain_result = swapchain_builder.set_desired_format(surface_format)
 									.set_desired_present_mode(VK_PRESENT_MODE_FIFO_KHR)
-									.set_desired_extent(veekay::app.window_width, veekay::app.window_height)
+									.set_desired_extent(app.window_width, app.window_height)
 									.add_image_usage_flags(VK_IMAGE_USAGE_TRANSFER_DST_BIT)
 									.build();
 
-		if (!swapchain_result)
-		{
+		if (!swapchain_result) {
 			std::cerr << swapchain_result.error().message() << '\n';
 			return 1;
 		}
@@ -235,10 +227,6 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 		(void)io;
 
 		ImGui::StyleColorsDark();
-		float xscale = 1.0f, yscale = 1.0f;
-		glfwGetWindowContentScale(window, &xscale, &yscale);
-		ImGui::GetStyle().ScaleAllSizes(xscale);
-		io.FontGlobalScale = xscale;
 
 		ImGui_ImplGlfw_InitForVulkan(window, true);
 
@@ -256,8 +244,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 				.pPoolSizes = &size,
 			};
 
-			if (vkCreateDescriptorPool(vk_device, &info, 0, &imgui_descriptor_pool) != VK_SUCCESS)
-			{
+			if (vkCreateDescriptorPool(vk_device, &info, 0, &imgui_descriptor_pool) != VK_SUCCESS) {
 				std::cerr << "Failed to create Vulkan descriptor pool for ImGui\n";
 				return 1;
 			}
@@ -305,8 +292,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 				.pDependencies = &dependency,
 			};
 
-			if (vkCreateRenderPass(vk_device, &info, nullptr, &imgui_render_pass) != VK_SUCCESS)
-			{
+			if (vkCreateRenderPass(vk_device, &info, nullptr, &imgui_render_pass) != VK_SUCCESS) {
 				std::cerr << "Failed to create ImGui Vulkan render pass\n";
 				return 1;
 			}
@@ -326,11 +312,9 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 			imgui_framebuffers.resize(count);
 
-			for (size_t i = 0; i < count; ++i)
-			{
+			for (size_t i = 0; i < count; ++i) {
 				info.pAttachments = &vk_swapchain_image_views[i];
-				if (vkCreateFramebuffer(vk_device, &info, nullptr, &imgui_framebuffers[i]) != VK_SUCCESS)
-				{
+				if (vkCreateFramebuffer(vk_device, &info, nullptr, &imgui_framebuffers[i]) != VK_SUCCESS) {
 					std::cerr << "Failed to create Vulkan framebuffer " << i << '\n';
 					return 1;
 				}
@@ -349,8 +333,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 					.queueFamilyIndex = vk_graphics_queue_family,
 				};
 
-				if (vkCreateCommandPool(vk_device, &info, nullptr, &imgui_command_pool) != VK_SUCCESS)
-				{
+				if (vkCreateCommandPool(vk_device, &info, nullptr, &imgui_command_pool) != VK_SUCCESS) {
 					std::cerr << "Failed to create ImGui Vulkan command pool\n";
 					return 1;
 				}
@@ -364,8 +347,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 					.commandBufferCount = static_cast<uint32_t>(imgui_command_buffers.size()),
 				};
 
-				if (vkAllocateCommandBuffers(vk_device, &info, imgui_command_buffers.data()) != VK_SUCCESS)
-				{
+				if (vkAllocateCommandBuffers(vk_device, &info, imgui_command_buffers.data()) != VK_SUCCESS) {
 					std::cerr << "Failed to allocate ImGui Vulkan command buffers\n";
 					return 1;
 				}
@@ -396,13 +378,11 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 		vk_image_depth_format = VK_FORMAT_UNDEFINED;
 
-		for (const auto &f : candidates)
-		{
+		for (const auto &f : candidates) {
 			VkFormatProperties properties;
 			vkGetPhysicalDeviceFormatProperties(vk_physical_device, f, &properties);
 
-			if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
-			{
+			if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
 				vk_image_depth_format = f;
 				break;
 			}
@@ -422,8 +402,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
 		};
 
-		if (vkCreateImage(vk_device, &info, nullptr, &vk_image_depth) != VK_SUCCESS)
-		{
+		if (vkCreateImage(vk_device, &info, nullptr, &vk_image_depth) != VK_SUCCESS) {
 			std::cerr << "Failed to create Vulkan depth image\n";
 			return 1;
 		}
@@ -437,20 +416,17 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 		vkGetPhysicalDeviceMemoryProperties(vk_physical_device, &properties);
 
 		uint32_t index = UINT_MAX;
-		for (uint32_t i = 0; i < properties.memoryTypeCount; ++i)
-		{
+		for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
 			const VkMemoryType &type = properties.memoryTypes[i];
 
 			if ((requirements.memoryTypeBits & (1 << i)) &&
-				(type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-			{
+				(type.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
 				index = i;
 				break;
 			}
 		}
 
-		if (index == UINT_MAX)
-		{
+		if (index == UINT_MAX) {
 			std::cerr << "Failed to find required memory type for Vulkan depth image\n";
 			return 1;
 		}
@@ -461,14 +437,12 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.memoryTypeIndex = index,
 		};
 
-		if (vkAllocateMemory(vk_device, &info, nullptr, &vk_image_depth_memory) != VK_SUCCESS)
-		{
+		if (vkAllocateMemory(vk_device, &info, nullptr, &vk_image_depth_memory) != VK_SUCCESS) {
 			std::cerr << "Failed to allocate memory for Vulkan depth image\n";
 			return 1;
 		}
 
-		if (vkBindImageMemory(vk_device, vk_image_depth, vk_image_depth_memory, 0) != VK_SUCCESS)
-		{
+		if (vkBindImageMemory(vk_device, vk_image_depth, vk_image_depth_memory, 0) != VK_SUCCESS) {
 			std::cerr << "Failed to bind Vulkan depth image with device memory\n";
 			return 1;
 		}
@@ -489,8 +463,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			},
 		};
 
-		if (vkCreateImageView(vk_device, &info, nullptr, &vk_image_depth_view) != VK_SUCCESS)
-		{
+		if (vkCreateImageView(vk_device, &info, nullptr, &vk_image_depth_view) != VK_SUCCESS) {
 			std::cerr << "Failed to create Vulkan depth image view\n";
 			return 1;
 		}
@@ -566,8 +539,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.pDependencies = &dependency,
 		};
 
-		if (vkCreateRenderPass(vk_device, &info, nullptr, &vk_render_pass) != VK_SUCCESS)
-		{
+		if (vkCreateRenderPass(vk_device, &info, nullptr, &vk_render_pass) != VK_SUCCESS) {
 			std::cerr << "Failed to create render pass\n";
 			return 1;
 		}
@@ -595,11 +567,9 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 		vk_framebuffers.resize(count);
 
-		for (size_t i = 0; i < count; ++i)
-		{
+		for (size_t i = 0; i < count; ++i) {
 			attachments[0] = vk_swapchain_image_views[i];
-			if (vkCreateFramebuffer(vk_device, &info, nullptr, &vk_framebuffers[i]) != VK_SUCCESS)
-			{
+			if (vkCreateFramebuffer(vk_device, &info, nullptr, &vk_framebuffers[i]) != VK_SUCCESS) {
 				std::cerr << "Failed to create Vulkan framebuffer " << i << '\n';
 				return 1;
 			}
@@ -618,16 +588,14 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 		vk_present_semaphores.resize(vk_swapchain_images.size());
 
-		for (size_t i = 0, e = vk_swapchain_images.size(); i != e; ++i)
-		{
+		for (size_t i = 0, e = vk_swapchain_images.size(); i != e; ++i) {
 			vkCreateSemaphore(vk_device, &sem_info, nullptr, &vk_present_semaphores[i]);
 		}
 
 		vk_render_semaphores.resize(max_frames_in_flight);
 		vk_in_flight_fences.resize(max_frames_in_flight);
 
-		for (uint32_t i = 0; i < max_frames_in_flight; ++i)
-		{
+		for (uint32_t i = 0; i < max_frames_in_flight; ++i) {
 			vkCreateSemaphore(vk_device, &sem_info, nullptr, &vk_render_semaphores[i]);
 			vkCreateFence(vk_device, &fence_info, nullptr, &vk_in_flight_fences[i]);
 		}
@@ -640,8 +608,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.queueFamilyIndex = vk_graphics_queue_family,
 		};
 
-		if (vkCreateCommandPool(vk_device, &info, nullptr, &vk_command_pool) != VK_SUCCESS)
-		{
+		if (vkCreateCommandPool(vk_device, &info, nullptr, &vk_command_pool) != VK_SUCCESS) {
 			std::cerr << "Failed to create Vulkan command pool\n";
 			return 1;
 		}
@@ -657,8 +624,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.commandBufferCount = static_cast<uint32_t>(vk_command_buffers.size()),
 		};
 
-		if (vkAllocateCommandBuffers(vk_device, &info, vk_command_buffers.data()) != VK_SUCCESS)
-		{
+		if (vkAllocateCommandBuffers(vk_device, &info, vk_command_buffers.data()) != VK_SUCCESS) {
 			std::cerr << "Failed to allocate Vulkan command buffers\n";
 			return 1;
 		}
@@ -673,8 +639,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 			.commandBufferCount = 1,
 		};
 
-		if (vkAllocateCommandBuffers(vk_device, &info, &onetime_command_buffer) != VK_SUCCESS)
-		{
+		if (vkAllocateCommandBuffers(vk_device, &info, &onetime_command_buffer) != VK_SUCCESS) {
 			std::cerr << "Failed to allocate Vulkan one-time command buffers\n";
 			return 1;
 		}
@@ -705,9 +670,8 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 		vkFreeCommandBuffers(vk_device, vk_command_pool, 1, &onetime_command_buffer);
 	}
-	vk_current_frame = 0;
-	while (veekay::app.running && !glfwWindowShouldClose(window))
-	{
+
+	while (veekay::app.running && !glfwWindowShouldClose(window)) {
 		veekay::input::cache();
 
 		glfwPollEvents();
@@ -808,13 +772,11 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 
 	vkDestroyCommandPool(vk_device, vk_command_pool, nullptr);
 
-	for (size_t i = 0, e = vk_swapchain_images.size(); i != e; ++i)
-	{
+	for (size_t i = 0, e = vk_swapchain_images.size(); i != e; ++i) {
 		vkDestroySemaphore(vk_device, vk_present_semaphores[i], nullptr);
 	}
 
-	for (size_t i = 0; i < max_frames_in_flight; ++i)
-	{
+	for (size_t i = 0; i < max_frames_in_flight; ++i) {
 		vkDestroySemaphore(vk_device, vk_render_semaphores[i], nullptr);
 		vkDestroyFence(vk_device, vk_in_flight_fences[i], nullptr);
 	}
@@ -828,8 +790,7 @@ int veekay::run(const veekay::ApplicationInfo &app_info)
 	vkDestroyCommandPool(vk_device, imgui_command_pool, nullptr);
 	vkDestroyRenderPass(vk_device, imgui_render_pass, nullptr);
 
-	for (size_t i = 0, e = vk_framebuffers.size(); i != e; ++i)
-	{
+	for (size_t i = 0, e = vk_framebuffers.size(); i != e; ++i) {
 		vkDestroyFramebuffer(vk_device, vk_framebuffers[i], nullptr);
 		vkDestroyFramebuffer(vk_device, imgui_framebuffers[i], nullptr);
 		vkDestroyImageView(vk_device, vk_swapchain_image_views[i], nullptr);
