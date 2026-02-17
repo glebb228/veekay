@@ -3,57 +3,45 @@
 layout (location = 0) in vec3 v_position;
 layout (location = 1) in vec3 v_normal;
 layout (location = 2) in vec2 v_uv;
+layout (location = 3) in vec3 v_color;
+
 
 layout (location = 0) out vec3 f_position;
 layout (location = 1) out vec3 f_normal;
 layout (location = 2) out vec2 f_uv;
+layout (location = 3) out vec3 f_color;
 
-layout(binding = 0, std140) uniform SceneUniforms {
-    mat4 view_projection;
 
-    vec3 view_position;
-    float _pad0;
+layout (binding = 0, std140) uniform SceneUniforms {
 
-    vec3 ambient_light_intensity;
-    float _pad1;
+  mat4 view_projection;
+  vec4 camera_position;
 
-    vec3 sun_light_direction;
-    float _pad2;
+  vec4 dir_light_dir;
+  vec4 dir_light_color;
+};
 
-    vec3 sun_light_color;
-    float _pad3;
-
-    uint spot_lights_count;
-    uint _pad4_0;
-    uint _pad4_1;
-    uint _pad4_2;
-} scene;
 
 layout (binding = 1, std140) uniform ModelUniforms {
-    mat4 model;
 
-    vec3 albedo_color;
-    float _pad10;
+  mat4 model;
+  vec4 albedo_color;
 
-    vec3 specular_color;
-    float _pad12;
+  vec4 specular_color;
+  vec4 misc;
+};
 
-    float shininess;
-    uint _pad13_0;
-    uint _pad13_1;
-    uint _pad13_2;
-} model;
 
 void main() {
-    vec4 world_pos = model.model * vec4(v_position, 1.0);
 
-    // нормали -> world
-    mat3 normal_mat = transpose(inverse(mat3(model.model)));
-    vec3 world_normal = normalize(normal_mat * v_normal);
+    vec4 position = model * vec4(v_position, 1.0f);
+    vec4 normal = model * vec4(v_normal, 0.0f);
+    vec3 world_normal = normalize(normal.xyz);
 
-    gl_Position = scene.view_projection * world_pos;
+    gl_Position = view_projection * position;
 
-    f_position = world_pos.xyz;
-    f_normal = world_normal;
+    f_position = position.xyz;
+    f_normal = world_normal.xyz;
     f_uv = v_uv;
+    f_color = v_color;
 }

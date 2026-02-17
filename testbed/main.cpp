@@ -1,99 +1,99 @@
 #include <cstdint>
-#include <cstring>
 #include <vector>
 #include <iostream>
 #include <fstream>
-#include <string>
-#include <algorithm>
 #include <cmath>
+
 #include <veekay/veekay.hpp>
+
 #include <vulkan/vulkan_core.h>
 #include <imgui.h>
+#include <lodepng.h>
+
+#ifndef M_PI
+constexpr float M_PI = 3.14159265358979323846f;
+#endif
 
 namespace
 {
-    constexpr uint32_t max_models = 1024;
-    constexpr uint32_t max_spot_lights = 16;
-    size_t aligned_sizeof;
 
-    float mouse_sens = 0.75f;
-    float ambient_light = 0.025f;
-    bool camera_control = false;
-    bool animate_lights = true;
-    bool use_transform_matrix = false;
-    bool spot_follows_camera = true;
-
-    struct DirectionalLight
+    struct Vector
     {
-        veekay::vec3 color = {1.0f, 1.0f, 1.0f};
-        float intensity = 0.2f;
-        veekay::vec3 direction = {0.15f, 1.0f, 0.3f};
+        float x, y, z;
     };
-    DirectionalLight directional_light;
+
+    constexpr uint32_t max_models = 1024;
+    constexpr uint32_t max_materials = 8;
+    const uint32_t max_point_lights = 8;
+    const uint32_t max_spot_lights = 4;
+
+    int point_lights_number = 0;
+    int spot_lights_number = 0;
+    float current_time = 0.0f;
+
+    const float mouse_speed = 0.1f;
+    const float mouse_sens = 0.0025f;
+
+    struct SceneUniforms
+    {
+        veekay::mat4 view_projection;
+        veekay::vec4 camera_position;
+        veekay::vec4 dir_light_dir;
+        veekay::vec4 dir_light_color;
+        float time;
+    };
+
+    /*
+     * misc.x = shininess
+     * misc.y = emissive strength
+     * misc.z = opacity
+     * misc.w = flags or specular scale
+     * */
+    struct ModelUniforms
+    {
+        veekay::mat4 model;
+        veekay::vec4 albedo_color;
+        veekay::vec4 specular_color;
+        veekay::vec4 misc;
+    };
+
+    struct PointLightCPU
+    {
+
+        // position and intensity
+        veekay::vec4 pos_int;
+
+        // color and radius
+        veekay::vec4 color_radius;
+
+        // parameters of attenuation
+        veekay::vec4 atten;
+    };
+
+    struct SpotLightCPU
+    {
+
+        // position and intensity
+        veekay::vec4 pos_int;
+
+        // direction and inner degree
+        veekay::vec4 dir_inner;
+
+        // color and outer degree
+        veekay::vec4 color_outer;
+
+        // parameters of attenuation
+        veekay::vec4 atten;
+    };
 
     struct Vertex
     {
         veekay::vec3 position;
         veekay::vec3 normal;
         veekay::vec2 uv;
-    };
-
-    // scene data structure
-    struct SceneUniforms
-    {
-        veekay::mat4 view_projection;
-
-        veekay::vec3 view_position;
-        float _pad0;
-
-        veekay::vec3 ambient_light_intensity;
-        float _pad1;
-
-        veekay::vec3 sun_light_direction;
-        float _pad2;
-
-        veekay::vec3 sun_light_color;
-        float _pad3;
-
-        uint32_t spot_lights_count;
-        uint32_t _pad4[3];
-    };
-
-    // model data structure
-    struct ModelUniforms
-    {
-
-        // matrix from local to world coordinates
-        veekay::mat4 model;
-
-        // diffuse color
-        veekay::vec3 albedo_color;
-        float _pad0;
-
-        // spectacular highlights color
-        veekay::vec3 specular_color;
-        float _pad2;
-
-        float shininess;
-        uint32_t _pad3[3];
-    };
-
-    typedef struct SpotLight
-    {
-        veekay::vec3 position;
-        float range; // дальность
-
-        veekay::vec3 direction; // нормализованный
-        float intensity;        // сила
-
         veekay::vec3 color;
-        float inner_cos; // cos(innerAngle)
+    };
 
-        float outer_cos; // cos(outerAngle)
-        float _pad0[3];
-    } SpotLight;
-
-    // 3D geometry
     struct Mesh
     {
         veekay::graphics::Buffer *vertex_buffer;
@@ -111,26 +111,36 @@ namespace
         veekay::mat4 matrix() const;
     };
 
-    // all components in one
     struct Model
     {
-
         Mesh mesh;
         Transform transform;
+        veekay::vec3 albedo_color = {1.0f, 1.0f, 1.0f};
+        veekay::vec3 specular_color = {1.0f, 1.0f, 1.0f};
+        float shininess = 32.0f;
+        int material_id = 0;
 
-        // main color
-        veekay::vec3 albedo_color;
-
-        // highlight color
-        veekay::vec3 specular_color;
-        float shininess;
+        float emissive_strength = 0.0f;
+        float opacity = 1.0f;
+        float specular_scale = 1.0f;
     };
+
+    enum class CameraViewMode
+    {
+        LookAt,
+        TransformInverse
+    };
+
+    CameraViewMode camera_view_mode = CameraViewMode::LookAt;
 
     struct Camera
     {
         constexpr static float default_fov = 60.0f;
         constexpr static float default_near_plane = 0.01f;
         constexpr static float default_far_plane = 100.0f;
+
+        // world up vector
+        veekay::vec3 up = {0.0f, 1.0f, 0.0f};
 
         veekay::vec3 position = {};
         veekay::vec3 rotation = {};
@@ -140,20 +150,10 @@ namespace
         float far_plane = default_far_plane;
 
         // NOTE: View matrix of camera (inverse of a transform)
-        // from world to local coordinates
         veekay::mat4 view() const;
 
         // NOTE: View and projection composition
         veekay::mat4 view_projection(float aspect_ratio) const;
-
-        // NOTE: Get camera forward direction
-        veekay::vec3 forward() const;
-
-        // NOTE: View matrix from transform matrix
-        veekay::mat4 view_transform() const;
-
-        // NOTE: Get camera transformation matrix
-        veekay::mat4 transform_matrix() const;
     };
 
     // NOTE: Scene objects
@@ -161,11 +161,9 @@ namespace
     {
 
         Camera camera{
-            .position = {-0.3f, -2.0f, -3.6f},
-            .rotation = {0.32f, 0.2f, 0.0f}};
+            .position = {0.0f, -0.5f, -3.0f}};
 
         std::vector<Model> models;
-        std::vector<SpotLight> spot_lights;
     }
 
     // NOTE: Vulkan objects
@@ -175,8 +173,13 @@ namespace
         VkShaderModule fragment_shader_module;
 
         VkDescriptorPool descriptor_pool;
-        VkDescriptorSetLayout descriptor_set_layout;
-        VkDescriptorSet descriptor_set;
+
+        // layouts for data descriptions, sets for specific data
+        VkDescriptorSetLayout scene_set_layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout material_set_layout = VK_NULL_HANDLE;
+        VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
+
+        std::vector<VkDescriptorSet> material_descriptor_sets;
 
         VkPipelineLayout pipeline_layout;
         VkPipeline pipeline;
@@ -184,233 +187,164 @@ namespace
         veekay::graphics::Buffer *scene_uniforms_buffer;
         veekay::graphics::Buffer *model_uniforms_buffer;
 
-        veekay::graphics::Buffer *spot_lights_buffer;
-
         Mesh plane_mesh;
         Mesh cube_mesh;
+
+        // dynamic buffers of light sources (updating using mmap)
+        veekay::graphics::Buffer *point_lights_ssbo = nullptr;
+        veekay::graphics::Buffer *spot_lights_ssbo = nullptr;
 
         veekay::graphics::Texture *missing_texture;
         VkSampler missing_texture_sampler;
 
-        veekay::graphics::Texture *texture;
-        VkSampler texture_sampler;
+        // default textures and samplers
+        veekay::graphics::Texture *empty_specular;
+        VkSampler empty_specular_sampler;
+
+        veekay::graphics::Texture *empty_emissive;
+        VkSampler empty_emissive_sampler;
+
+        VkSampler material_sampler = VK_NULL_HANDLE;
+
+        // struct for material of 3D object
+        struct Material
+        {
+            veekay::graphics::Texture *albedo = nullptr;
+            veekay::graphics::Texture *specular = nullptr;
+            veekay::graphics::Texture *emissive = nullptr;
+            VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+        };
+
+        std::vector<Material> materials;
     }
 
-    float toRadians(float degrees)
+    static veekay::graphics::Texture *loadTextureFromPNG(VkCommandBuffer cmd, const char *path)
     {
-        return degrees * float(M_PI) / 180.0f;
+        std::vector<unsigned char> image;
+        unsigned width, height;
+
+        unsigned result_decode = lodepng::decode(image, width, height, path);
+
+        if (result_decode)
+        {
+            std::cerr << "Failed to load image (PNG) '" << path << "' : " << result_decode << "\n";
+            return nullptr;
+        }
+
+        std::vector<uint32_t> pixels(width * height);
+
+        // image contains [R, G, B, A, R, G, B, A...]
+        for (size_t i = 0; i < width * height; ++i)
+        {
+            uint8_t r_component = image[4 * i + 0];
+            uint8_t g_component = image[4 * i + 1];
+            uint8_t b_component = image[4 * i + 2];
+            uint8_t a_component = image[4 * i + 3];
+            pixels[i] = (uint32_t(a_component) << 24) |
+                        (uint32_t(b_component) << 16) |
+                        (uint32_t(g_component) << 8) |
+                        uint32_t(r_component);
+        }
+
+        return new veekay::graphics::Texture(cmd, width, height, VK_FORMAT_B8G8R8A8_UNORM, pixels.data());
     }
 
     veekay::mat4 Transform::matrix() const
     {
+        auto translated_mat = veekay::mat4::translation(position);
+        auto scaled_mat = veekay::mat4::scaling(scale);
 
-        // scaling
-        veekay::mat4 scale_mat = veekay::mat4::scaling(scale);
-
-        // rotation relative to axis Y
-        veekay::mat4 y_rot = veekay::mat4::rotation({0.0f, 1.0f, 0.0f}, rotation.y);
-
-        // rotation relative to axis X
         veekay::mat4 x_rot = veekay::mat4::rotation({1.0f, 0.0f, 0.0f}, rotation.x);
-
-        // rotation relative to axis Z
+        veekay::mat4 y_rot = veekay::mat4::rotation({0.0f, 1.0f, 0.0f}, rotation.y);
         veekay::mat4 z_rot = veekay::mat4::rotation({0.0f, 0.0f, 1.0f}, rotation.z);
+        veekay::mat4 rotated = z_rot * y_rot * x_rot;
 
-        // composition of rotations
-        veekay::mat4 rotation_mat = y_rot * x_rot * z_rot;
-
-        // translation
-        veekay::mat4 translation_mat = veekay::mat4::translation(position);
-        return translation_mat * rotation_mat * scale_mat;
+        return scaled_mat * rotated * translated_mat;
     }
 
-    veekay::mat4 look_at_matrix(const veekay::vec3 &eye_vtr,
-                                const veekay::vec3 &target,
-                                const veekay::vec3 &world_y)
-    {
-        // camera axis z
-        veekay::vec3 axis_z = veekay::vec3::normalized(eye_vtr - target);
-
-        // camera axis x
-        veekay::vec3 axis_x = veekay::vec3::normalized(veekay::vec3::cross(world_y, axis_z));
-
-        // camera axis y
-        veekay::vec3 axis_y = veekay::vec3::cross(axis_z, axis_x);
-
-        /* Look-At
-         * [ Rx Ry Rz 0]     [  1  0  0  -Px ]
-         * [ Ux Uy Uz 0]  *  [  0  1  0  -Py ]
-         * [ Dx Dy Dz 0]     [  0  0  1  -Pz ]
-         * [ 0  0  0  1]     [  0  0  0   1  ]
-         * */
-
-        veekay::mat4 result_look_at;
-        result_look_at[0][0] = axis_x.x;
-        result_look_at[0][1] = axis_y.x;
-        result_look_at[0][2] = axis_z.x;
-        result_look_at[0][3] = 0.0f;
-
-        result_look_at[1][0] = axis_x.y;
-        result_look_at[1][1] = axis_y.y;
-        result_look_at[1][2] = axis_z.y;
-        result_look_at[1][3] = 0.0f;
-
-        result_look_at[2][0] = axis_x.z;
-        result_look_at[2][1] = axis_y.z;
-        result_look_at[2][2] = axis_z.z;
-        result_look_at[2][3] = 0.0f;
-
-        result_look_at[3][0] = -veekay::vec3::dot(axis_x, eye_vtr);
-        result_look_at[3][1] = -veekay::vec3::dot(axis_y, eye_vtr);
-        result_look_at[3][2] = -veekay::vec3::dot(axis_z, eye_vtr);
-        result_look_at[3][3] = 1.0f;
-
-        return result_look_at;
-    }
-
-    // calculate the vector of the camera's gaze direction
-    veekay::vec3 Camera::forward() const
-    {
-        float y_rad = rotation.y;
-        float x_rad = rotation.x;
-
-        float cos_y = cosf(y_rad);
-        float sin_y = sinf(y_rad);
-
-        // negative trigonometric
-        float cos_x = -cosf(x_rad);
-        float sin_x = -sinf(x_rad);
-
-        // uses spherical coordinates
-        veekay::vec3 result_forward = {sin_y * cos_x, sin_x, cos_y * cos_x};
-
-        result_forward = veekay::vec3::normalized(result_forward);
-
-        return result_forward;
-    }
-
-    // calculate camera view matrix
-    veekay::mat4 Camera::view() const
-    {
-        if (use_transform_matrix)
-        {
-            return view_transform();
-        }
-        // where camera looks now (vector)
-        veekay::vec3 forward = Camera::forward();
-
-        // where camera looks now (point)
-        veekay::vec3 target = position + forward;
-
-        // axis y
-        veekay::vec3 up = {0.0f, 1.0f, 0.0f};
-
-        return look_at_matrix(position, target, up);
-    }
-
-    static veekay::mat4 inverted(const veekay::mat4 &m)
-    {
-        float inv[16];
-        float det;
-        int i;
-
-        float m0 = m[0][0], m1 = m[0][1], m2 = m[0][2], m3 = m[0][3];
-        float m4 = m[1][0], m5 = m[1][1], m6 = m[1][2], m7 = m[1][3];
-        float m8 = m[2][0], m9 = m[2][1], m10 = m[2][2], m11 = m[2][3];
-        float m12 = m[3][0], m13 = m[3][1], m14 = m[3][2], m15 = m[3][3];
-
-        inv[0] = m5 * m10 * m15 - m5 * m11 * m14 - m9 * m6 * m15 +
-                 m9 * m7 * m14 + m13 * m6 * m11 - m13 * m7 * m10;
-
-        inv[4] = -m4 * m10 * m15 + m4 * m11 * m14 + m8 * m6 * m15 -
-                 m8 * m7 * m14 - m12 * m6 * m11 + m12 * m7 * m10;
-
-        inv[8] = m4 * m9 * m15 - m4 * m11 * m13 - m8 * m5 * m15 +
-                 m8 * m7 * m13 + m12 * m5 * m11 - m12 * m7 * m9;
-
-        inv[12] = -m4 * m9 * m14 + m4 * m10 * m13 + m8 * m5 * m14 -
-                  m8 * m6 * m13 - m12 * m5 * m10 + m12 * m6 * m9;
-
-        inv[1] = -m1 * m10 * m15 + m1 * m11 * m14 + m9 * m2 * m15 -
-                 m9 * m3 * m14 - m13 * m2 * m11 + m13 * m3 * m10;
-
-        inv[5] = m0 * m10 * m15 - m0 * m11 * m14 - m8 * m2 * m15 +
-                 m8 * m3 * m14 + m12 * m2 * m11 - m12 * m3 * m10;
-
-        inv[9] = -m0 * m9 * m15 + m0 * m11 * m13 + m8 * m1 * m15 -
-                 m8 * m3 * m13 - m12 * m1 * m11 + m12 * m3 * m9;
-
-        inv[13] = m0 * m9 * m14 - m0 * m10 * m13 - m8 * m1 * m14 +
-                  m8 * m2 * m13 + m12 * m1 * m10 - m12 * m2 * m9;
-
-        inv[2] = m1 * m6 * m15 - m1 * m7 * m14 - m5 * m2 * m15 +
-                 m5 * m3 * m14 + m13 * m2 * m7 - m13 * m3 * m6;
-
-        inv[6] = -m0 * m6 * m15 + m0 * m7 * m14 + m4 * m2 * m15 -
-                 m4 * m3 * m14 - m12 * m2 * m7 + m12 * m3 * m6;
-
-        inv[10] = m0 * m5 * m15 - m0 * m7 * m13 - m4 * m1 * m15 +
-                  m4 * m3 * m13 + m12 * m1 * m7 - m12 * m3 * m5;
-
-        inv[14] = -m0 * m5 * m14 + m0 * m6 * m13 + m4 * m1 * m14 -
-                  m4 * m2 * m13 - m12 * m1 * m6 + m12 * m2 * m5;
-
-        inv[3] = -m1 * m6 * m11 + m1 * m7 * m10 + m5 * m2 * m11 -
-                 m5 * m3 * m10 - m9 * m2 * m7 + m9 * m3 * m6;
-
-        inv[7] = m0 * m6 * m11 - m0 * m7 * m10 - m4 * m2 * m11 +
-                 m4 * m3 * m10 + m8 * m2 * m7 - m8 * m3 * m6;
-
-        inv[11] = -m0 * m5 * m11 + m0 * m7 * m9 + m4 * m1 * m11 -
-                  m4 * m3 * m9 - m8 * m1 * m7 + m8 * m3 * m5;
-
-        inv[15] = m0 * m5 * m10 - m0 * m6 * m9 - m4 * m1 * m10 +
-                  m4 * m2 * m9 + m8 * m1 * m6 - m8 * m2 * m5;
-
-        det = m0 * inv[0] + m1 * inv[4] + m2 * inv[8] + m3 * inv[12];
-
-        if (det == 0)
-        {
-            return veekay::mat4::identity();
-        }
-
-        det = 1.0f / det;
-
-        veekay::mat4 result;
-        for (i = 0; i < 16; i++)
-        {
-            result[i / 4][i % 4] = inv[i] * det;
-        }
-
-        return result;
-    }
-
-    // calculate combined view and projection matrix
-    veekay::mat4 Camera::view_projection(float aspect_ratio) const
+    veekay::mat4 lookAt(const veekay::vec3 &eye_vtr, const veekay::vec3 &target, const veekay::vec3 &world_y)
     {
 
-        auto projection = veekay::mat4::projection(fov, aspect_ratio, near_plane, far_plane);
+        veekay::vec3 f = veekay::vec3::normalized(target - eye_vtr);
 
-        return view() * projection;
-    }
+        veekay::vec3 s = veekay::vec3::normalized(veekay::vec3::cross(f, world_y));
 
-    veekay::mat4 Camera::transform_matrix() const
-    {
+        veekay::vec3 u = veekay::vec3::cross(s, f);
+
         veekay::mat4 result = veekay::mat4::identity();
 
-        result = veekay::mat4::rotation({0.0f, 1.0f, 0.0f}, rotation.y) * result;
-        result = veekay::mat4::rotation({1.0f, 0.0f, 0.0f}, -rotation.x) * result;
-        result = veekay::mat4::rotation({0.0f, 0.0f, 1.0f}, rotation.z) * result;
+        result.columns[0] = veekay::vec4{s.x,
+                                         u.x,
+                                         -f.x,
+                                         0.0f};
 
-        result = result * veekay::mat4::translation(position);
+        result.columns[1] = veekay::vec4{s.y,
+                                         u.y,
+                                         -f.y,
+                                         0.0f};
+
+        result.columns[2] = veekay::vec4{s.z,
+                                         u.z,
+                                         -f.z,
+                                         0.0f};
+
+        result.columns[3] = veekay::vec4{
+            -veekay::vec3::dot(s, eye_vtr),
+            -veekay::vec3::dot(u, eye_vtr),
+            veekay::vec3::dot(f, eye_vtr),
+            1.0f};
 
         return result;
     }
 
-    veekay::mat4 Camera::view_transform() const
+    veekay::mat4 Camera::view() const
     {
-        veekay::mat4 camera_transform = transform_matrix();
-        return inverted(camera_transform);
+
+        float cp = cosf(rotation.x);
+        veekay::vec3 forward = {-cp * sinf(rotation.y),
+                                sinf(rotation.x),
+                                -cp * cosf(rotation.y)};
+
+        if (camera_view_mode == CameraViewMode::LookAt)
+        {
+            veekay::vec3 center = position + forward;
+            return lookAt(position, center, up);
+        }
+        else
+        {
+
+            veekay::vec3 right = veekay::vec3::normalized(veekay::vec3::cross(forward, up));
+            veekay::vec3 camera_up = veekay::vec3::cross(right, forward);
+
+            veekay::mat4 rotated = veekay::mat4::identity();
+
+            rotated.columns[0] = veekay::vec4{right.x,
+                                              right.y,
+                                              right.z,
+                                              0.0f};
+
+            rotated.columns[1] = veekay::vec4{camera_up.x,
+                                              camera_up.y,
+                                              camera_up.z,
+                                              0.0f};
+
+            rotated.columns[2] = veekay::vec4{-forward.x,
+                                              -forward.y,
+                                              -forward.z,
+                                              0.0f};
+
+            rotated.columns[3] = veekay::vec4{0.0f, 0.0f, 0.0f, 1.0f};
+
+            auto translated = veekay::mat4::translation(position);
+            auto camera_matrix = rotated * translated;
+            return veekay::mat4::inverse(camera_matrix);
+        }
+    }
+
+    veekay::mat4 Camera::view_projection(float aspect_ratio) const
+    {
+        auto projection = veekay::mat4::projection(fov, aspect_ratio, near_plane, far_plane);
+        return view() * projection;
     }
 
     // NOTE: Loads shader byte code from file
@@ -418,6 +352,12 @@ namespace
     VkShaderModule loadShaderModule(const char *path)
     {
         std::ifstream file(path, std::ios::binary | std::ios::ate);
+
+        if (!file.is_open())
+        {
+            return VK_NULL_HANDLE;
+        }
+
         size_t size = file.tellg();
         std::vector<uint32_t> buffer(size / sizeof(uint32_t));
         file.seekg(0);
@@ -443,11 +383,6 @@ namespace
     {
         VkDevice &device = veekay::app.vk_device;
         VkPhysicalDevice &physical_device = veekay::app.vk_physical_device;
-
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(physical_device, &props);
-        uint32_t alignment = props.limits.minUniformBufferOffsetAlignment;
-        aligned_sizeof = ((sizeof(ModelUniforms) + alignment - 1) / alignment) * alignment;
 
         { // NOTE: Build graphics pipeline
             vertex_shader_module = loadShaderModule("./shaders/shader.vert.spv");
@@ -510,6 +445,13 @@ namespace
                     .binding = 0,
                     .format = VK_FORMAT_R32G32_SFLOAT,
                     .offset = offsetof(Vertex, uv),
+                },
+                // to pass the vertex color to the vertex shader
+                {
+                    .location = 3,
+                    .binding = 0,
+                    .format = VK_FORMAT_R32G32B32_SFLOAT,
+                    .offset = offsetof(Vertex, color),
                 },
             };
 
@@ -583,6 +525,14 @@ namespace
 
             // NOTE: Let fragment shader write all the color channels
             VkPipelineColorBlendAttachmentState attachment_info{
+                // enabling and configuring of alpha blending
+                .blendEnable = VK_TRUE,
+                .srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
+                .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                .colorBlendOp = VK_BLEND_OP_ADD,
+                .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
+                .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                .alphaBlendOp = VK_BLEND_OP_ADD,
                 .colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
                                   VK_COLOR_COMPONENT_G_BIT |
                                   VK_COLOR_COMPONENT_B_BIT |
@@ -610,13 +560,18 @@ namespace
                         .descriptorCount = 8,
                     },
                     {
+                        // descriptors for textures
+                        .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                        .descriptorCount = (uint32_t)(max_materials * 3),
+                    },
+                    {
                         .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                         .descriptorCount = 8,
                     }};
 
                 VkDescriptorPoolCreateInfo info{
                     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-                    .maxSets = 1,
+                    .maxSets = 1 + max_materials,
                     .poolSizeCount = sizeof(pools) / sizeof(pools[0]),
                     .pPoolSizes = pools,
                 };
@@ -629,8 +584,6 @@ namespace
                     return;
                 }
             }
-
-            // NOTE: Descriptor set layout specification
             {
                 VkDescriptorSetLayoutBinding bindings[] = {
                     {
@@ -645,12 +598,14 @@ namespace
                         .descriptorCount = 1,
                         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                     },
-                    {
-                        .binding = 2,
-                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        .descriptorCount = 1,
-                        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-                    }};
+                    {.binding = 2,
+                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                     .descriptorCount = 1,
+                     .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
+                    {.binding = 3,
+                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                     .descriptorCount = 1,
+                     .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT}};
 
                 VkDescriptorSetLayoutCreateInfo info{
                     .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -659,7 +614,7 @@ namespace
                 };
 
                 if (vkCreateDescriptorSetLayout(device, &info, nullptr,
-                                                &descriptor_set_layout) != VK_SUCCESS)
+                                                &scene_set_layout) != VK_SUCCESS)
                 {
                     std::cerr << "Failed to create Vulkan descriptor set layout\n";
                     veekay::app.running = false;
@@ -667,36 +622,44 @@ namespace
                 }
             }
 
+            // binding materials
             {
-                VkDescriptorSetAllocateInfo info{
-                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                    .descriptorPool = descriptor_pool,
-                    .descriptorSetCount = 1,
-                    .pSetLayouts = &descriptor_set_layout,
+                VkDescriptorSetLayoutBinding material_bindings[] = {
+                    {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                    {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                    {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
                 };
 
-                if (vkAllocateDescriptorSets(device, &info, &descriptor_set) != VK_SUCCESS)
+                VkDescriptorSetLayoutCreateInfo info{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                     .bindingCount = (uint32_t)(sizeof(material_bindings) / sizeof(material_bindings[0])),
+                                                     .pBindings = material_bindings};
+
+                if (vkCreateDescriptorSetLayout(device, &info, nullptr, &material_set_layout) != VK_SUCCESS)
                 {
-                    std::cerr << "Failed to create Vulkan descriptor set\n";
+                    std::cerr << "Failed to create material descriptor set layout.\n";
                     veekay::app.running = false;
                     return;
                 }
             }
 
             // NOTE: Declare external data sources, only push constants this time
-            VkPipelineLayoutCreateInfo layout_info{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                .setLayoutCount = 1,
-                .pSetLayouts = &descriptor_set_layout,
-            };
-
-            // NOTE: Create pipeline layout
-            if (vkCreatePipelineLayout(device, &layout_info,
-                                       nullptr, &pipeline_layout) != VK_SUCCESS)
             {
-                std::cerr << "Failed to create Vulkan pipeline layout\n";
-                veekay::app.running = false;
-                return;
+                VkDescriptorSetLayout setLayouts[] = {scene_set_layout, material_set_layout};
+
+                VkPipelineLayoutCreateInfo layout_info{
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    .setLayoutCount = 2,
+                    .pSetLayouts = setLayouts,
+                };
+
+                // NOTE: Create pipeline layout
+                if (vkCreatePipelineLayout(device, &layout_info,
+                                           nullptr, &pipeline_layout) != VK_SUCCESS)
+                {
+                    std::cerr << "Failed to create Vulkan pipeline layout\n";
+                    veekay::app.running = false;
+                    return;
+                }
             }
 
             VkGraphicsPipelineCreateInfo info{
@@ -724,6 +687,40 @@ namespace
             }
         }
 
+        {
+            VkDescriptorSetAllocateInfo allocInfo{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = descriptor_pool,
+                .descriptorSetCount = 1,
+                .pSetLayouts = &scene_set_layout,
+            };
+
+            if (vkAllocateDescriptorSets(device, &allocInfo, &scene_descriptor_set) != VK_SUCCESS)
+            {
+                std::cerr << "Failed to allocate scene descriptor set\n";
+                veekay::app.running = false;
+                return;
+            }
+        }
+
+        {
+            material_descriptor_sets.resize(max_materials);
+
+            std::vector<VkDescriptorSetLayout> material_layouts(max_materials, material_set_layout);
+
+            VkDescriptorSetAllocateInfo allocInfo{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                                  .descriptorPool = descriptor_pool,
+                                                  .descriptorSetCount = (uint32_t)material_layouts.size(),
+                                                  .pSetLayouts = material_layouts.data()};
+
+            if (vkAllocateDescriptorSets(device, &allocInfo, material_descriptor_sets.data()) != VK_SUCCESS)
+            {
+                std::cerr << "Failed to allocate material descriptor sets.\n";
+                veekay::app.running = false;
+                return;
+            }
+        }
+
         scene_uniforms_buffer = new veekay::graphics::Buffer(
             sizeof(SceneUniforms),
             nullptr,
@@ -734,10 +731,12 @@ namespace
             nullptr,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
-        spot_lights_buffer = new veekay::graphics::Buffer(
-            max_spot_lights * sizeof(SpotLight),
-            nullptr,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        size_t point_temp_size = sizeof(int) * 4 + max_point_lights * sizeof(PointLightCPU);
+        size_t spot_temp_size = sizeof(int) * 4 + max_spot_lights * sizeof(SpotLightCPU);
+
+        // creating ssbo
+        point_lights_ssbo = new veekay::graphics::Buffer(point_temp_size, nullptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        spot_lights_ssbo = new veekay::graphics::Buffer(spot_temp_size, nullptr, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
         // NOTE: This texture and sampler is used when texture could not be loaded
         {
@@ -763,6 +762,57 @@ namespace
             missing_texture = new veekay::graphics::Texture(cmd, 2, 2,
                                                             VK_FORMAT_B8G8R8A8_UNORM,
                                                             pixels);
+
+            // creating empty textures
+
+            if (vkCreateSampler(device, &info, nullptr, &empty_specular_sampler) != VK_SUCCESS)
+            {
+                std::cerr << "Failed to create Vulkan texture sampler\n";
+                veekay::app.running = false;
+                return;
+            }
+
+            uint32_t emptySpecularPixels[] = {
+                0xff000000,
+                0xff000000,
+                0xff000000,
+                0xff000000,
+            };
+
+            empty_specular = new veekay::graphics::Texture(cmd, 2, 2, VK_FORMAT_B8G8R8A8_UNORM, emptySpecularPixels);
+
+            if (vkCreateSampler(device, &info, nullptr, &empty_emissive_sampler) != VK_SUCCESS)
+            {
+                std::cerr << "Failed to create Vulkan texture sampler\n";
+                veekay::app.running = false;
+                return;
+            }
+
+            uint32_t emptyEmissivePixels[] = {
+                0x00000000,
+                0x00000000,
+                0x00000000,
+                0x00000000,
+            };
+
+            empty_emissive = new veekay::graphics::Texture(cmd, 2, 2, VK_FORMAT_B8G8R8A8_UNORM, emptyEmissivePixels);
+        }
+
+        {
+            VkSamplerCreateInfo sInfo{};
+            sInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            sInfo.magFilter = VK_FILTER_LINEAR;
+            sInfo.minFilter = VK_FILTER_LINEAR;
+            sInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+            sInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+
+            if (vkCreateSampler(device, &sInfo, nullptr, &material_sampler) != VK_SUCCESS)
+            {
+                std::cerr << "Failed to create material sampler\n";
+                veekay::app.running = false;
+                return;
+            }
         }
 
         {
@@ -778,16 +828,20 @@ namespace
                     .range = sizeof(ModelUniforms),
                 },
                 {
-                    .buffer = spot_lights_buffer->buffer,
+                    .buffer = point_lights_ssbo->buffer,
                     .offset = 0,
-                    .range = max_spot_lights * sizeof(SpotLight),
+                    .range = VK_WHOLE_SIZE,
                 },
-            };
+                {
+                    .buffer = spot_lights_ssbo->buffer,
+                    .offset = 0,
+                    .range = VK_WHOLE_SIZE,
+                }};
 
             VkWriteDescriptorSet write_infos[] = {
                 {
                     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = descriptor_set,
+                    .dstSet = scene_descriptor_set,
                     .dstBinding = 0,
                     .dstArrayElement = 0,
                     .descriptorCount = 1,
@@ -796,7 +850,7 @@ namespace
                 },
                 {
                     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = descriptor_set,
+                    .dstSet = scene_descriptor_set,
                     .dstBinding = 1,
                     .dstArrayElement = 0,
                     .descriptorCount = 1,
@@ -805,17 +859,117 @@ namespace
                 },
                 {
                     .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .dstSet = descriptor_set,
+                    .dstSet = scene_descriptor_set,
                     .dstBinding = 2,
                     .dstArrayElement = 0,
                     .descriptorCount = 1,
                     .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     .pBufferInfo = &buffer_infos[2],
                 },
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = scene_descriptor_set,
+                    .dstBinding = 3,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    .pBufferInfo = &buffer_infos[3],
+                },
             };
 
             vkUpdateDescriptorSets(device, sizeof(write_infos) / sizeof(write_infos[0]),
                                    write_infos, 0, nullptr);
+        }
+
+        materials.resize(max_materials);
+        // loading textures
+        {
+            materials[0].albedo = loadTextureFromPNG(cmd, "./assets/grass.png");
+
+            if (!materials[0].albedo)
+            {
+                materials[0].albedo = missing_texture;
+            }
+
+            materials[0].specular = empty_specular;
+            materials[0].emissive = empty_emissive;
+
+            materials[1].albedo = loadTextureFromPNG(cmd, "./assets/leather.png");
+            if (!materials[1].albedo)
+            {
+                materials[1].albedo = missing_texture;
+            }
+            materials[1].specular = empty_specular;
+            materials[1].emissive = empty_emissive;
+
+            if (!materials[1].emissive)
+            {
+                materials[1].emissive = empty_emissive;
+            }
+
+            materials[2].albedo = loadTextureFromPNG(cmd, "./assets/snow.png");
+
+            if (!materials[2].albedo)
+            {
+                materials[2].albedo = missing_texture;
+            }
+            materials[2].specular = loadTextureFromPNG(cmd, "./assets/camen.png");
+            materials[2].specular = empty_specular;
+
+            materials[2].emissive = empty_emissive;
+            materials[3].albedo = loadTextureFromPNG(cmd, "./assets/tree.png");
+            if (!materials[3].albedo)
+            {
+                materials[3].albedo = missing_texture;
+            }
+            materials[3].specular = empty_specular;
+            materials[3].emissive = empty_emissive;
+
+            for (uint32_t i = 4; i < max_materials; ++i)
+            {
+                materials[i].albedo = missing_texture;
+                materials[i].specular = empty_specular;
+                materials[i].emissive = empty_emissive;
+            }
+        }
+
+        for (uint32_t i = 0; i < max_materials; ++i)
+        {
+
+            VkDescriptorImageInfo albedoInfo{.sampler = material_sampler,
+                                             .imageView = materials[i].albedo->view,
+                                             .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+            VkDescriptorImageInfo specInfo{.sampler = material_sampler,
+                                           .imageView = materials[i].specular->view,
+                                           .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+            VkDescriptorImageInfo emissiveInfo{.sampler = material_sampler,
+                                               .imageView = materials[i].emissive->view,
+                                               .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+
+            // 3 for albedo, specular, emissive
+            VkWriteDescriptorSet temp_writes[3]{};
+
+            temp_writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            temp_writes[0].dstSet = material_descriptor_sets[i];
+            temp_writes[0].dstBinding = 0;
+            temp_writes[0].descriptorCount = 1;
+            temp_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            temp_writes[0].pImageInfo = &albedoInfo;
+
+            temp_writes[1] = temp_writes[0];
+            temp_writes[1].dstBinding = 1;
+            temp_writes[1].pImageInfo = &specInfo;
+
+            temp_writes[2] = temp_writes[0];
+            temp_writes[2].dstBinding = 2;
+            temp_writes[2].pImageInfo = &emissiveInfo;
+
+            vkUpdateDescriptorSets(device, 3, temp_writes, 0, nullptr);
+
+            // saving descriptor set in material structure
+            materials[i].descriptor_set = material_descriptor_sets[i];
         }
 
         // NOTE: Plane mesh initialization
@@ -826,10 +980,10 @@ namespace
             //  |       \  |
             // (v3)------(v2)
             std::vector<Vertex> vertices = {
-                {{-5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f}},
-                {{5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 1.0f}},
-                {{-5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f}},
+                {{-5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{5.0f, 0.0f, 5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-5.0f, 0.0f, -5.0f}, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
             };
 
             std::vector<uint32_t> indices = {
@@ -849,36 +1003,30 @@ namespace
         // NOTE: Cube mesh initialization
         {
             std::vector<Vertex> vertices = {
-
-                {{-0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
-                {{+0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
-                {{-0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}},
-
-                {{+0.5f, -0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, -0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-
-                {{+0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
-                {{-0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
-                {{-0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}},
-
-                {{-0.5f, -0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{-0.5f, -0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{-0.5f, +0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-                {{-0.5f, +0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}},
-
-                {{-0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, -0.5f, -0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{-0.5f, -0.5f, -0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}},
-
-                {{-0.5f, +0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{+0.5f, +0.5f, +0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
-                {{-0.5f, +0.5f, +0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}},
+                {{-0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, -0.5f}, {0.0f, 0.0f, -1.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, +0.5f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, -0.5f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, -0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, +0.5f}, {0.0f, 0.0f, 1.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, -0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, -0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, -0.5f}, {-1.0f, 0.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, +0.5f}, {-1.0f, 0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, +0.5f}, {0.0f, -1.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, -0.5f, -0.5f}, {0.0f, -1.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, -0.5f, -0.5f}, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, -0.5f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+                {{+0.5f, +0.5f, +0.5f}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
+                {{-0.5f, +0.5f, +0.5f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f, 1.0f}},
             };
 
             std::vector<uint32_t> indices = {
@@ -935,63 +1083,168 @@ namespace
         models.emplace_back(Model{
             .mesh = plane_mesh,
             .transform = Transform{},
-            .albedo_color = {0.98f, 0.85f, 0.90f},
-            .specular_color = {0.94f, 0.90f, 0.92f},
-            .shininess = 32.0f,
-        });
+            .albedo_color = veekay::vec3{1.0f, 1.0f, 1.0f},
+            .material_id = 0,
+            .emissive_strength = 0.0f,
+            .opacity = 1.0f,
+            .specular_scale = 1.0f});
 
         models.emplace_back(Model{
             .mesh = cube_mesh,
             .transform = Transform{
-                .position = {2.0f, -0.5f, -1.0f},
-                .scale = {0.8f, 0.8f, 0.8f},
-                .rotation = {0.0f, M_PI / 6.0f, 0.0f},
+                .position = {-2.0f, -0.5f, -1.5f},
             },
-            .albedo_color = {0.95f, 0.88f, 0.75f},
-            .specular_color = {0.90f, 0.92f, 0.95f},
-            .shininess = 128.0f,
-        });
+            .albedo_color = veekay::vec3{1.0f, 1.0f, 1.0f},
+            .material_id = 2,
+            .emissive_strength = 0.0f,
+            .opacity = 1.0f,
+            .specular_scale = 1.0f});
 
         models.emplace_back(Model{
             .mesh = cube_mesh,
             .transform = Transform{
-                .position = {-2.0f, -0.5f, -0.5f},
-                .scale = {0.9f, 0.9f, 0.9f},
-                .rotation = {0.0f, M_PI / 4.0f, 0.0f},
+                .position = {1.5f, -0.5f, -0.5f},
             },
-            .albedo_color = {0.88f, 0.95f, 0.85f},
-            .specular_color = {0.92f, 0.95f, 0.90f},
-            .shininess = 96.0f,
-        });
+            .albedo_color = veekay::vec3{1.0f, 1.0f, 1.0f},
+            .material_id = 1,
+            .emissive_strength = 1.0f,
+            .opacity = 1.0f,
+            .specular_scale = -1.0f});
 
         models.emplace_back(Model{
             .mesh = cube_mesh,
             .transform = Transform{
                 .position = {0.0f, -0.5f, 1.0f},
             },
-            .albedo_color = {0.92f, 0.85f, 0.95f},
-            .specular_color = {0.98f, 0.94f, 0.90f},
-            .shininess = 156.0f,
-        });
+            .albedo_color = veekay::vec3{1.0f, 1.0f, 1.0f},
+            .material_id = 0,
+            .emissive_strength = 0.0f,
+            .opacity = 0.55f,
+            .specular_scale = 1.6f});
 
-        spot_lights.emplace_back(SpotLight{
-            .position = camera.position,
-            .range = 10.0f,
-            .direction = veekay::vec3::normalized(-camera.forward()),
-            .intensity = 45.0f,
-            .color = veekay::vec3{1.0f, 0.98f, 0.96f},
-            .inner_cos = cosf(toRadians(18.0f)),
-            .outer_cos = cosf(toRadians(26.0f)),
-        });
-    };
+        // ssbo initialization for point lights
+        {
+            char *current_memory = static_cast<char *>(point_lights_ssbo->mapped_region);
+
+            int *header = reinterpret_cast<int *>(current_memory);
+
+            header[0] = point_lights_number;
+
+            header[1] = 0;
+            header[2] = 0;
+            header[3] = 0;
+
+            PointLightCPU *scene_point_lights = reinterpret_cast<PointLightCPU *>(current_memory + 16);
+
+            PointLightCPU pl{};
+            pl.pos_int = veekay::vec4{0.0f,
+                                      -1.0f,
+                                      3.0f,
+                                      3.6f};
+
+            pl.color_radius = veekay::vec4{0.26f,
+                                           0.36f,
+                                           0.95f,
+                                           10.0f};
+
+            pl.atten = veekay::vec4{1.0f,
+                                    0.09f,
+                                    0.032f,
+                                    1.0f};
+
+            scene_point_lights[0] = pl;
+
+            for (uint32_t i = 1; i < 8; ++i)
+                scene_point_lights[i] = PointLightCPU{};
+        }
+
+        // ssbo initialization for spot lights
+        {
+            char *current_memory = static_cast<char *>(spot_lights_ssbo->mapped_region);
+
+            int *header = reinterpret_cast<int *>(current_memory);
+
+            header[0] = spot_lights_number;
+
+            header[1] = 0;
+            header[2] = 0;
+            header[3] = 0;
+
+            SpotLightCPU *scene_spot_lights = reinterpret_cast<SpotLightCPU *>(current_memory + 16);
+
+            SpotLightCPU sl{};
+
+            sl.pos_int = veekay::vec4{-2.0f,
+                                      -7.0f,
+                                      -1.0f,
+                                      2.0f};
+
+            veekay::vec3 dir = {0.0f,
+                                1.0f,
+                                0.0f};
+
+            float inner_degree = 12.0f;
+            float outer_degree = 18.0f;
+
+            sl.dir_inner = veekay::vec4{dir.x,
+                                        dir.y,
+                                        dir.z,
+                                        cosf(inner_degree * M_PI / 180.0f)};
+
+            sl.color_outer = veekay::vec4{1.0f,
+                                          0.0f,
+                                          0.0f,
+                                          (cosf(outer_degree * M_PI / 180.0f))};
+
+            sl.atten = veekay::vec4{1.0f, 0.09f, 0.032f, 1.0f};
+
+            scene_spot_lights[0] = sl;
+
+            for (uint32_t i = 1; i < 4; ++i)
+                scene_spot_lights[i] = SpotLightCPU{};
+        }
+    }
 
     // NOTE: Destroy resources here, do not cause leaks in your program!
     void shutdown()
     {
         VkDevice &device = veekay::app.vk_device;
 
-        vkDestroySampler(device, missing_texture_sampler, nullptr);
+        if (material_sampler)
+        {
+            vkDestroySampler(device, material_sampler, nullptr);
+        }
+
+        if (missing_texture_sampler)
+        {
+            vkDestroySampler(device, missing_texture_sampler, nullptr);
+        }
+
+        for (auto &mat : materials)
+        {
+            if (mat.albedo && mat.albedo != missing_texture)
+                delete mat.albedo;
+            if (mat.specular && mat.specular != empty_specular)
+                delete mat.specular;
+            if (mat.emissive && mat.emissive != empty_emissive)
+                delete mat.emissive;
+        }
+
         delete missing_texture;
+
+        if (empty_specular_sampler)
+        {
+            vkDestroySampler(device, empty_specular_sampler, nullptr);
+        }
+
+        delete empty_specular;
+
+        if (empty_emissive_sampler)
+        {
+            vkDestroySampler(device, empty_emissive_sampler, nullptr);
+        }
+
+        delete empty_emissive;
 
         delete cube_mesh.index_buffer;
         delete cube_mesh.vertex_buffer;
@@ -999,12 +1252,26 @@ namespace
         delete plane_mesh.index_buffer;
         delete plane_mesh.vertex_buffer;
 
+        delete point_lights_ssbo;
+        delete spot_lights_ssbo;
+
         delete model_uniforms_buffer;
         delete scene_uniforms_buffer;
-        delete spot_lights_buffer;
 
-        vkDestroyDescriptorSetLayout(device, descriptor_set_layout, nullptr);
-        vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+        if (scene_set_layout)
+        {
+            vkDestroyDescriptorSetLayout(device, scene_set_layout, nullptr);
+        }
+
+        if (material_set_layout)
+        {
+            vkDestroyDescriptorSetLayout(device, material_set_layout, nullptr);
+        }
+
+        if (descriptor_pool)
+        {
+            vkDestroyDescriptorPool(device, descriptor_pool, nullptr);
+        }
 
         vkDestroyPipeline(device, pipeline, nullptr);
         vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -1014,152 +1281,214 @@ namespace
 
     void update(double time)
     {
-        ImGui::Begin("CONTROLS");
+        current_time = static_cast<float>(time);
 
-        ImGui::SeparatorText("CAMERA");
-        ImGui::Text("camera position: %.2f, %.2f, %.2f",
-                    camera.position.x, camera.position.y, camera.position.z);
+        ImGui::Begin("SETTINGS");
 
-        ImGui::SeparatorText("CAMERA MATRIX METHOD");
-        ImGui::Checkbox("Use Transform Matrix", &use_transform_matrix);
-        if (use_transform_matrix)
+        ImGui::Text("CAMERA PARAMETERS");
+        ImGui::InputFloat3("position", reinterpret_cast<float *>(&camera.position));
+        ImGui::SliderFloat("FOV", &camera.fov, 10.0f, 120.0f);
+        const char *modes[] = {"LookAt", "TransformInverse"};
+        int selected = (camera_view_mode == CameraViewMode::LookAt) ? 0 : 1;
+        if (ImGui::Combo("mode", &selected, modes, IM_ARRAYSIZE(modes)))
         {
-            ImGui::Text("Using: Transform Matrix (Inverse)");
-        }
-        else
-        {
-            ImGui::Text("Using: Look-At Matrix");
+            camera_view_mode = (selected == 0) ? CameraViewMode::LookAt : CameraViewMode::TransformInverse;
         }
 
-        ImGui::SeparatorText("VIEW");
-        ImGui::Checkbox("animate lights ?", &animate_lights);
+        ImGui::Separator();
 
-        ImGui::SeparatorText("AMBIENT LIGHT SETTINGS");
-        ImGui::SliderFloat("ambient light", &ambient_light, 0.0f, 1.0f);
+        static float dir_dir[3] = {0.3f, -1.0f, -0.4f};
+        static bool dir_enabled = true;
+        static float dir_color[3] = {1.0f, 1.0f, 1.0f};
+        static float dir_intensity = 1.5f;
+        ImGui::Text("DIRECTIONAL LIGHT PARAMETERS");
+        ImGui::InputFloat3("direction of light", dir_dir);
+        ImGui::ColorEdit3("direction light color", dir_color);
+        ImGui::SliderFloat("direction light intensity", &dir_intensity, 0.0f, 5.0f);
+        ImGui::Checkbox("direction light enabled?", &dir_enabled);
 
-        ImGui::SeparatorText("DIRECTIONAL LIGHT SETTINGS");
-
-        ImGui::SliderFloat("intensity", &directional_light.intensity, 0.0f, 2.0f);
-        ImGui::ColorEdit3("color", &directional_light.color.x);
-
-        ImGui::SliderFloat3("direction", &directional_light.direction.x, -1.0f, 1.0f);
-        if (ImGui::Button("reset direction"))
+        ImGui::Text("POINT LIGHTS PARAMETERS");
         {
-            directional_light.direction = {0.15f, 1.0f, 0.3f};
-        }
-        directional_light.direction = veekay::vec3::normalized(directional_light.direction);
+            char *current_memory = static_cast<char *>(point_lights_ssbo->mapped_region);
+            int *header = reinterpret_cast<int *>(current_memory);
 
-        ImGui::Text("normalized direction: %.2f, %.2f, %.2f",
-                    directional_light.direction.x, directional_light.direction.y, directional_light.direction.z);
+            ImGui::SliderInt("amount of point lights", &header[0], 0, 8);
+
+            PointLightCPU *pls = reinterpret_cast<PointLightCPU *>(current_memory + 16);
+
+            int n = header[0];
+            for (int i = 0; i < n; ++i)
+            {
+                ImGui::PushID(i);
+                ImGui::Text("point light %d", i);
+                ImGui::InputFloat3("position", &pls[i].pos_int.x);
+                ImGui::SliderFloat("intensity", &pls[i].pos_int.w, 0.0f, 10.0f);
+                ImGui::ColorEdit3("color", &pls[i].color_radius.x);
+                ImGui::InputFloat("radius", &pls[i].color_radius.w);
+                ImGui::InputFloat3("attenuation", &pls[i].atten.x);
+                bool enabled = pls[i].atten.w > 0.5f;
+                if (ImGui::Checkbox("enabled ?", &enabled))
+                    pls[i].atten.w = enabled ? 1.0f : 0.0f;
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::Separator();
+        ImGui::Text("SPOT LIGHTS PARAMETERS");
+        {
+            char *current_memory = static_cast<char *>(spot_lights_ssbo->mapped_region);
+            int *header = reinterpret_cast<int *>(current_memory);
+            ImGui::SliderInt("amount spot lights", &header[0], 0, 4);
+
+            SpotLightCPU *sls = reinterpret_cast<SpotLightCPU *>(current_memory + 16);
+            int n = header[0];
+            for (int i = 0; i < n; ++i)
+            {
+                ImGui::PushID(100 + i);
+                ImGui::Text("spot light %d", i);
+                ImGui::InputFloat3("position", &sls[i].pos_int.x);
+                ImGui::ColorEdit3("color", &sls[i].color_outer.x);
+                ImGui::SliderFloat("intensity", &sls[i].pos_int.w, 0.0f, 10.0f);
+                ImGui::InputFloat3("direction", &sls[i].dir_inner.x);
+
+                float innerDeg = acosf(sls[i].dir_inner.w) * 180.0f / M_PI;
+                float outerDeg = acosf(sls[i].color_outer.w) * 180.0f / M_PI;
+                if (ImGui::SliderFloat("inner degree", &innerDeg, 0.0f, 90.0f))
+                {
+                    sls[i].dir_inner.w = cosf(innerDeg * M_PI / 180.0f);
+                }
+                if (ImGui::SliderFloat("outer degree", &outerDeg, 0.0f, 90.0f))
+                {
+                    sls[i].color_outer.w = cosf(outerDeg * M_PI / 180.0f);
+                }
+                ImGui::InputFloat3("attenuation", &sls[i].atten.x);
+                bool enabled = sls[i].atten.w > 0.5f;
+                if (ImGui::Checkbox("enabled?", &enabled))
+                    sls[i].atten.w = enabled ? 1.0f : 0.0f;
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+        }
+
         ImGui::End();
 
+        if (!ImGui::IsWindowHovered())
         {
             using namespace veekay::input;
-            if (camera_control)
-            {
 
-                auto move_delta = mouse::cursorDelta();
-
-                camera.rotation.y = fmod(2.0f * M_PI + camera.rotation.y + move_delta.x * mouse_sens * 0.02f, 2.0f * M_PI);
-                camera.rotation.x = fmod(camera.rotation.x + move_delta.y * mouse_sens * 0.02f, 2.0f * M_PI);
-                camera.rotation.x = std::clamp(camera.rotation.x, -0.96f * float(M_PI_2), 0.96f * float(M_PI_2));
-            }
-
-            auto view = camera.view();
-
-            veekay::vec3 right = {0.1f * cos(camera.rotation.y), 0.0f, -0.1f * sin(camera.rotation.y)};
-            veekay::vec3 up = {0.0f, -0.1f, 0.0f};
-            veekay::vec3 front = {0.1f * sin(camera.rotation.y), 0.0f, 0.1f * cos(camera.rotation.y)};
-
-            if (keyboard::isKeyPressed(keyboard::Key::c))
-            {
-                camera_control = !camera_control;
-                mouse::setCaptured(camera_control);
-            }
+            float cp = cosf(camera.rotation.x);
+            veekay::vec3 forward = {-cp * sinf(camera.rotation.y), sinf(camera.rotation.x), -cp * cosf(camera.rotation.y)};
+            veekay::vec3 right = veekay::vec3::normalized(veekay::vec3::cross(forward, camera.up));
+            veekay::vec3 up = veekay::vec3::normalized(veekay::vec3::cross(forward, right));
 
             if (keyboard::isKeyDown(keyboard::Key::w))
-                camera.position += front;
-
+            {
+                camera.position -= forward * mouse_speed;
+            }
             if (keyboard::isKeyDown(keyboard::Key::s))
-                camera.position -= front;
-
+            {
+                camera.position += forward * mouse_speed;
+            }
             if (keyboard::isKeyDown(keyboard::Key::d))
-                camera.position += right;
-
+            {
+                camera.position += right * mouse_speed;
+            }
             if (keyboard::isKeyDown(keyboard::Key::a))
-                camera.position -= right;
-
+            {
+                camera.position -= right * mouse_speed;
+            }
             if (keyboard::isKeyDown(keyboard::Key::q))
-                camera.position += up;
-
+            {
+                camera.position += up * mouse_speed;
+            }
             if (keyboard::isKeyDown(keyboard::Key::z))
-                camera.position -= up;
-
-            if (spot_follows_camera && !spot_lights.empty())
             {
-                spot_lights[0].position = camera.position;
-                spot_lights[0].direction = veekay::vec3::normalized(-camera.forward());
+                camera.position -= up * mouse_speed;
+            }
+
+            if (mouse::isButtonDown(mouse::Button::left))
+            {
+                auto md = mouse::cursorDelta();
+
+                camera.rotation.y += float(md.x) * mouse_sens;
+                camera.rotation.x += float(-md.y) * mouse_sens;
+
+                const float max_pitch_angle_radians = 1.49f;
+
+                if (camera.rotation.x > max_pitch_angle_radians)
+                {
+                    camera.rotation.x = max_pitch_angle_radians;
+                }
+                if (camera.rotation.x < -max_pitch_angle_radians)
+                {
+                    camera.rotation.x = -max_pitch_angle_radians;
+                }
             }
         }
 
-        if (animate_lights)
-        {
-            for (size_t i = 0; i < spot_lights.size(); ++i)
-            {
-                spot_lights[i].direction.x += sinf(time + i * M_PI_4) / 400.0f;
-                spot_lights[i].direction.z += cosf(time + i * M_PI_4) / 400.0f;
-            }
-        }
+        // aspect ratio for view-projection matrix
+        float aspect = float(veekay::app.window_width) / float(veekay::app.window_height);
 
-        veekay::vec3 sun_direction, sun_color;
-        float ambient_level = ambient_light;
-        sun_direction = directional_light.direction;
-        sun_color = directional_light.color * directional_light.intensity;
+        // uniform buffer for scene data for shader
+        SceneUniforms scene_uniforms{};
 
-        ambient_level *= 0.4;
+        scene_uniforms.view_projection = camera.view_projection(aspect);
 
-        float aspect_ratio = float(veekay::app.window_width) / float(veekay::app.window_height);
+        scene_uniforms.camera_position = veekay::vec4{camera.position.x, camera.position.y, camera.position.z, 1.0f};
 
-        SceneUniforms scene_uniforms{
-            .view_projection = camera.view_projection(aspect_ratio),
-            .view_position = camera.position,
-            .ambient_light_intensity = {ambient_level, ambient_level, ambient_level},
-            .sun_light_direction = sun_direction,
-            .sun_light_color = sun_color,
-            .spot_lights_count = static_cast<uint32_t>(spot_lights.size()),
-        };
+        scene_uniforms.dir_light_dir = veekay::vec4{veekay::vec3::normalized({dir_dir[0], dir_dir[1], dir_dir[2]}).x,
+                                                    veekay::vec3::normalized({dir_dir[0], dir_dir[1], dir_dir[2]}).y,
+                                                    veekay::vec3::normalized({dir_dir[0], dir_dir[1], dir_dir[2]}).z,
+                                                    dir_enabled ? 1.0f : 0.0f};
+
+        scene_uniforms.dir_light_color = veekay::vec4{dir_color[0], dir_color[1], dir_color[2], dir_intensity};
+
+        scene_uniforms.time = current_time;
 
         std::vector<ModelUniforms> model_uniforms(models.size());
 
+        // updating uniform-buffers for every object
         for (size_t i = 0, n = models.size(); i < n; ++i)
         {
-            const Model &model = models[i];
-            ModelUniforms &uniforms = model_uniforms[i];
 
-            uniforms.model = model.transform.matrix();
-            uniforms.albedo_color = model.albedo_color;
+            const Model &current_model = models[i];
 
-            uniforms.specular_color = model.specular_color;
-            uniforms.shininess = model.shininess;
+            ModelUniforms uniform_for_model{};
+
+            uniform_for_model.model = current_model.transform.matrix();
+
+            uniform_for_model.albedo_color = veekay::vec4{current_model.albedo_color.x,
+                                                          current_model.albedo_color.y,
+                                                          current_model.albedo_color.z,
+                                                          0.0f};
+
+            uniform_for_model.specular_color = veekay::vec4{current_model.specular_color.x,
+                                                            current_model.specular_color.y,
+                                                            current_model.specular_color.z,
+                                                            0.0f};
+
+            uniform_for_model.misc = veekay::vec4{current_model.shininess,
+                                                  current_model.emissive_strength,
+                                                  current_model.opacity,
+                                                  current_model.specular_scale};
+
+            model_uniforms[i] = uniform_for_model;
         }
 
         *(SceneUniforms *)scene_uniforms_buffer->mapped_region = scene_uniforms;
 
-        uint8_t *base = static_cast<uint8_t *>(model_uniforms_buffer->mapped_region);
+        const size_t alignment = veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
 
+        // coping data from uniforms to GPU
         for (size_t i = 0, n = model_uniforms.size(); i < n; ++i)
         {
-            std::memcpy(base + i * aligned_sizeof, &model_uniforms[i], sizeof(ModelUniforms));
-        }
 
-        if (spot_lights_buffer)
-        {
-            if (!spot_lights.empty())
-            {
-                std::memcpy(spot_lights_buffer->mapped_region,
-                            spot_lights.data(),
-                            spot_lights.size() * sizeof(SpotLight));
-            }
+            const ModelUniforms &uniforms = model_uniforms[i];
+
+            char *const pointer = static_cast<char *>(model_uniforms_buffer->mapped_region) + i * alignment;
+
+            *reinterpret_cast<ModelUniforms *>(pointer) = uniforms;
         }
     }
 
@@ -1204,7 +1533,7 @@ namespace
         VkBuffer current_vertex_buffer = VK_NULL_HANDLE;
         VkBuffer current_index_buffer = VK_NULL_HANDLE;
 
-        const size_t model_uniorms_alignment =
+        const size_t model_uniforms_alignment =
             veekay::graphics::Buffer::structureAlignment(sizeof(ModelUniforms));
 
         for (size_t i = 0, n = models.size(); i < n; ++i)
@@ -1224,9 +1553,21 @@ namespace
                 vkCmdBindIndexBuffer(cmd, current_index_buffer, zero_offset, VK_INDEX_TYPE_UINT32);
             }
 
-            uint32_t offset = uint32_t(i * aligned_sizeof);
+            uint32_t offset = i * model_uniforms_alignment;
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-                                    0, 1, &descriptor_set, 1, &offset);
+                                    0, 1, &scene_descriptor_set, 1, &offset);
+
+            // Binding materials for every model by id
+            int materialId = model.material_id;
+
+            if (materialId < 0 || materialId >= (int)materials.size())
+            {
+                materialId = 0;
+            }
+
+            VkDescriptorSet matSet = materials[materialId].descriptor_set;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                    1, 1, &matSet, 0, nullptr);
 
             vkCmdDrawIndexed(cmd, mesh.indices, 1, 0, 0, 0);
         }
@@ -1239,7 +1580,6 @@ namespace
 
 int main()
 {
-    std::srand(time(nullptr));
     return veekay::run({
         .init = initialize,
         .shutdown = shutdown,
