@@ -1,0 +1,9 @@
+{
+  "cmake.configureArgs": [
+    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    "-DVulkan_LIBRARY=/Users/glebkozlov/VulkanSDK/1.4.321.0/macOS/lib/libvulkan.dylib",
+    "-DVulkan_INCLUDE_DIR=/Users/glebkozlov/VulkanSDK/1.4.321.0/macOS/include"
+  ],
+  "cmake.copyCompileCommands": "${workspaceFolder}/compile_commands.json",
+  "C_Cpp.default.compileCommands": "${workspaceFolder}/compile_commands.json"
+}
